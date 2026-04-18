@@ -17,7 +17,7 @@ import { execSync } from "child_process";
 // ─── Onboarding ───────────────────────────────────────────────────────────────
 
 function checkOnboarding() {
-  const required = ["BITGET_API_KEY", "BITGET_SECRET_KEY", "BITGET_PASSPHRASE"];
+  const required = ["BYBIT_API_KEY", "BYBIT_SECRET_KEY"];
   const missing = required.filter((k) => !process.env[k]);
 
   if (!existsSync(".env")) {
@@ -27,10 +27,9 @@ function checkOnboarding() {
     writeFileSync(
       ".env",
       [
-        "# BitGet credentials",
-        "BITGET_API_KEY=",
-        "BITGET_SECRET_KEY=",
-        "BITGET_PASSPHRASE=",
+        "# Bybit credentials",
+        "BYBIT_API_KEY=",
+        "BYBIT_SECRET_KEY=",
         "",
         "# Trading config",
         "PORTFOLIO_VALUE_USD=1000",
@@ -45,7 +44,7 @@ function checkOnboarding() {
       execSync("open .env");
     } catch {}
     console.log(
-      "Fill in your BitGet credentials in .env then re-run: node bot.js\n",
+      "Fill in your Bybit credentials in .env then re-run: node bot.js\n",
     );
     process.exit(0);
   }
@@ -79,11 +78,11 @@ const CONFIG = {
   maxTradesPerDay: parseInt(process.env.MAX_TRADES_PER_DAY || "3"),
   paperTrading: process.env.PAPER_TRADING !== "false",
   tradeMode: process.env.TRADE_MODE || "spot",
-  bitget: {
-    apiKey: process.env.BITGET_API_KEY,
-    secretKey: process.env.BITGET_SECRET_KEY,
-    passphrase: process.env.BITGET_PASSPHRASE,
-    baseUrl: process.env.BITGET_BASE_URL || "https://api.bitget.com",
+  bybit: {
+    apiKey: process.env.BYBIT_API_KEY,
+    secretKey: process.env.BYBIT_SECRET_KEY,
+    baseUrl: process.env.BYBIT_BASE_URL || "https://api.bybit.com",
+    recvWindow: "5000",
   },
 };
 
@@ -107,30 +106,23 @@ function countTodaysTrades(log) {
   ).length;
 }
 
-// ─── Market Data (Binance public API — free, no auth) ───────────────────────
+// ─── Market Data ─────────────────────────────────────────────────────────────
 
 async function fetchCandles(symbol, interval, limit = 100) {
-  // Map our timeframe format to Binance interval format
-  const intervalMap = {
-    "1m": "1m",
-    "3m": "3m",
-    "5m": "5m",
-    "15m": "15m",
-    "30m": "30m",
-    "1H": "1h",
-    "4H": "4h",
-    "1D": "1d",
-    "1W": "1w",
-  };
-  const binanceInterval = intervalMap[interval] || "1m";
+  return fetchCandlesBybit(symbol, interval, limit);
+}
 
-  const url = `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${binanceInterval}&limit=${limit}`;
+async function fetchCandlesBybit(symbol, interval, limit) {
+  const intervalMap = { "1m":"1","3m":"3","5m":"5","15m":"15","30m":"30","1H":"60","4H":"240","1D":"D","1W":"W" };
+  const bybitInterval = intervalMap[interval] || "5";
+  const url = `https://api.bybit.com/v5/market/kline?category=linear&symbol=${symbol}&interval=${bybitInterval}&limit=${limit}`;
   const res = await fetch(url);
-  if (!res.ok) throw new Error(`Binance API error: ${res.status}`);
+  if (!res.ok) throw new Error(`Bybit kline API error: ${res.status}`);
   const data = await res.json();
-
-  return data.map((k) => ({
-    time: k[0],
+  if (data.retCode !== 0) throw new Error(`Bybit kline error: ${data.retMsg}`);
+  // Bybit returns newest first — reverse to oldest first
+  return data.result.list.reverse().map((k) => ({
+    time: parseInt(k[0]),
     open: parseFloat(k[1]),
     high: parseFloat(k[2]),
     low: parseFloat(k[3]),
@@ -180,9 +172,108 @@ function calcVWAP(candles) {
   return cumVol === 0 ? null : cumTPV / cumVol;
 }
 
-// ─── Safety Check ───────────────────────────────────────────────────────────
+// ─── 15m ORB + 5m FVG Safety Check ──────────────────────────────────────────
 
-function runSafetyCheck(price, ema8, vwap, rsi3, rules) {
+function detectFVGTouchingRange(candles5m, orbHigh, orbLow) {
+  // Scan recent 5m candles for a 3-candle FVG that touches the opening range
+  // Bullish FVG: candle[i-1].high < candle[i+1].low, middle candle bullish, touches orbHigh
+  // Bearish FVG: candle[i-1].low > candle[i+1].high, middle candle bearish, touches orbLow
+  for (let i = 1; i < candles5m.length - 1; i++) {
+    const c1 = candles5m[i - 1];
+    const c2 = candles5m[i];
+    const c3 = candles5m[i + 1];
+    if (!c1 || !c2 || !c3) continue;
+
+    const bullishFVG = c1.high < c3.low && c2.close > c2.open;
+    const bearishFVG = c1.low > c3.high && c2.close < c2.open;
+
+    if (bullishFVG) {
+      // At least one candle inside range, at least one above orbHigh
+      const touchesHigh = c1.close <= orbHigh || c2.low <= orbHigh || c3.low <= orbHigh;
+      const breakHigh   = c2.close > orbHigh || c3.close > orbHigh;
+      if (touchesHigh && breakHigh) {
+        const fvgLow  = c1.high;  // bottom of gap
+        const fvgHigh = c3.low;   // top of gap
+        const limitEntry = (fvgLow + fvgHigh) / 2;
+        const stopLoss   = c1.low;
+        return { type: "bullish", fvgLow, fvgHigh, limitEntry, stopLoss, candleIdx: i };
+      }
+    }
+
+    if (bearishFVG) {
+      const touchesLow = c1.close >= orbLow || c2.high >= orbLow || c3.high >= orbLow;
+      const breakLow   = c2.close < orbLow || c3.close < orbLow;
+      if (touchesLow && breakLow) {
+        const fvgHigh = c1.low;   // top of gap
+        const fvgLow  = c3.high;  // bottom of gap
+        const limitEntry = (fvgLow + fvgHigh) / 2;
+        const stopLoss   = c1.high;
+        return { type: "bearish", fvgLow, fvgHigh, limitEntry, stopLoss, candleIdx: i };
+      }
+    }
+  }
+  return null;
+}
+
+// Returns the active session config if we're in a valid trading window
+function getActiveSession(candles5m, now) {
+  const todayUTC = now.toISOString().slice(0, 10);
+
+  const sessions = [
+    {
+      name: "London",
+      // 8:00 AM London = 07:00 UTC (BST/summer) or 08:00 UTC (GMT/winter)
+      opens: [
+        new Date(`${todayUTC}T07:00:00.000Z`).getTime(), // BST (Apr–Oct)
+        new Date(`${todayUTC}T08:00:00.000Z`).getTime(), // GMT (Nov–Mar)
+      ],
+      windowMins: 120, // 8:00–10:00 AM London
+    },
+    {
+      name: "New York",
+      // 9:30 AM EST = 13:30 UTC (EDT) or 14:30 UTC (EST)
+      opens: [
+        new Date(`${todayUTC}T13:30:00.000Z`).getTime(), // EDT (Mar–Nov)
+        new Date(`${todayUTC}T14:30:00.000Z`).getTime(), // EST (Nov–Mar)
+      ],
+      windowMins: 135, // 9:30–12:00 PM EST
+    },
+  ];
+
+  for (const session of sessions) {
+    for (const openTime of session.opens) {
+      const orbEnd   = openTime + 15 * 60000; // 15m candle closes
+      const winClose = openTime + (session.windowMins + 15) * 60000;
+
+      // ORB candle must exist in data
+      const orbCandle = candles5m.find(
+        (c) => c.time >= openTime && c.time < openTime + 15 * 60000,
+      );
+      if (!orbCandle) continue;
+
+      const orbComplete    = now.getTime() >= orbEnd;
+      const beforeDeadline = now.getTime() < winClose;
+
+      if (orbComplete && beforeDeadline) {
+        const orbCandles = candles5m.filter(
+          (c) => c.time >= openTime && c.time < orbEnd,
+        );
+        return {
+          name: session.name,
+          openTime,
+          orbEnd,
+          winClose,
+          orbHigh: Math.max(...orbCandles.map((c) => c.high)),
+          orbLow:  Math.min(...orbCandles.map((c) => c.low)),
+          sessionCandles: candles5m.filter((c) => c.time >= orbEnd),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function runSafetyCheck(candles5m, rules) {
   const results = [];
 
   const check = (label, required, actual, pass) => {
@@ -192,90 +283,56 @@ function runSafetyCheck(price, ema8, vwap, rsi3, rules) {
     console.log(`     Required: ${required} | Actual: ${actual}`);
   };
 
-  console.log("\n── Safety Check ─────────────────────────────────────────\n");
+  console.log("\n── Safety Check (15m ORB + 5m FVG) ─────────────────────\n");
 
-  // Determine bias first
-  const bullishBias = price > vwap && price > ema8;
-  const bearishBias = price < vwap && price < ema8;
+  const now = new Date();
+  const session = getActiveSession(candles5m, now);
 
-  if (bullishBias) {
-    console.log("  Bias: BULLISH — checking long entry conditions\n");
+  // ── Check 1: Active trading session
+  check(
+    "Active trading session (London 8–10am / New York 9:45am–12pm)",
+    "Yes",
+    session ? `Yes — ${session.name} session` : "No active session right now",
+    session !== null,
+  );
 
-    // 1. Price above VWAP
-    check(
-      "Price above VWAP (buyers in control)",
-      `> ${vwap.toFixed(2)}`,
-      price.toFixed(2),
-      price > vwap,
-    );
+  if (!session) {
+    return { results, allPass: false, side: null, fvg: null };
+  }
 
-    // 2. Price above EMA(8)
-    check(
-      "Price above EMA(8) (uptrend confirmed)",
-      `> ${ema8.toFixed(2)}`,
-      price.toFixed(2),
-      price > ema8,
-    );
+  console.log(`\n  Session: ${session.name}`);
+  console.log(`  Opening Range (15m): High $${session.orbHigh.toFixed(2)} | Low $${session.orbLow.toFixed(2)}\n`);
 
-    // 3. RSI(3) pullback
-    check(
-      "RSI(3) below 30 (snap-back setup in uptrend)",
-      "< 30",
-      rsi3.toFixed(2),
-      rsi3 < 30,
-    );
+  // ── Check 2: FVG touching the opening range on 5m chart
+  const fvg = detectFVGTouchingRange(session.sessionCandles, session.orbHigh, session.orbLow);
 
-    // 4. Not overextended from VWAP
-    const distFromVWAP = Math.abs((price - vwap) / vwap) * 100;
-    check(
-      "Price within 1.5% of VWAP (not overextended)",
-      "< 1.5%",
-      `${distFromVWAP.toFixed(2)}%`,
-      distFromVWAP < 1.5,
-    );
-  } else if (bearishBias) {
-    console.log("  Bias: BEARISH — checking short entry conditions\n");
+  check(
+    "5m Fair Value Gap touching opening range",
+    "3-candle FVG with one body inside range, one outside",
+    fvg
+      ? `${fvg.type.toUpperCase()} FVG — entry $${fvg.limitEntry.toFixed(2)}, SL $${fvg.stopLoss.toFixed(2)}`
+      : "No valid FVG found yet",
+    fvg !== null,
+  );
 
-    check(
-      "Price below VWAP (sellers in control)",
-      `< ${vwap.toFixed(2)}`,
-      price.toFixed(2),
-      price < vwap,
-    );
+  const side = fvg ? (fvg.type === "bullish" ? "long" : "short") : null;
 
-    check(
-      "Price below EMA(8) (downtrend confirmed)",
-      `< ${ema8.toFixed(2)}`,
-      price.toFixed(2),
-      price < ema8,
-    );
-
-    check(
-      "RSI(3) above 70 (reversal setup in downtrend)",
-      "> 70",
-      rsi3.toFixed(2),
-      rsi3 > 70,
-    );
-
-    const distFromVWAP = Math.abs((price - vwap) / vwap) * 100;
-    check(
-      "Price within 1.5% of VWAP (not overextended)",
-      "< 1.5%",
-      `${distFromVWAP.toFixed(2)}%`,
-      distFromVWAP < 1.5,
-    );
+  if (side) {
+    const riskPerUnit = Math.abs(fvg.limitEntry - fvg.stopLoss);
+    const target = fvg.type === "bullish"
+      ? fvg.limitEntry + riskPerUnit * 2
+      : fvg.limitEntry - riskPerUnit * 2;
+    console.log(`\n  Bias: ${side.toUpperCase()}`);
+    console.log(`  Limit entry:  $${fvg.limitEntry.toFixed(2)}`);
+    console.log(`  Stop loss:    $${fvg.stopLoss.toFixed(2)}`);
+    console.log(`  Target (2:1): $${target.toFixed(2)}`);
+    console.log(`  Risk per unit: $${riskPerUnit.toFixed(2)}`);
   } else {
-    console.log("  Bias: NEUTRAL — no clear direction. No trade.\n");
-    results.push({
-      label: "Market bias",
-      required: "Bullish or bearish",
-      actual: "Neutral",
-      pass: false,
-    });
+    console.log(`\n  Bias: NEUTRAL — waiting for valid FVG setup`);
   }
 
   const allPass = results.every((r) => r.pass);
-  return { results, allPass };
+  return { results, allPass, side, fvg };
 }
 
 // ─── Trade Limits ────────────────────────────────────────────────────────────
@@ -297,7 +354,7 @@ function checkTradeLimits(log) {
   );
 
   const tradeSize = Math.min(
-    CONFIG.portfolioValue * 0.01,
+    CONFIG.portfolioValue * 0.30,
     CONFIG.maxTradeSizeUSD,
   );
 
@@ -315,56 +372,51 @@ function checkTradeLimits(log) {
   return true;
 }
 
-// ─── BitGet Execution ────────────────────────────────────────────────────────
+// ─── Bybit Execution ─────────────────────────────────────────────────────────
 
-function signBitGet(timestamp, method, path, body = "") {
-  const message = `${timestamp}${method}${path}${body}`;
+function signBybit(timestamp, body = "") {
+  const message = `${timestamp}${CONFIG.bybit.apiKey}${CONFIG.bybit.recvWindow}${body}`;
   return crypto
-    .createHmac("sha256", CONFIG.bitget.secretKey)
+    .createHmac("sha256", CONFIG.bybit.secretKey)
     .update(message)
-    .digest("base64");
+    .digest("hex");
 }
 
-async function placeBitGetOrder(symbol, side, sizeUSD, price) {
+async function placeBybitOrder(symbol, side, sizeUSD, price) {
   const quantity = (sizeUSD / price).toFixed(6);
   const timestamp = Date.now().toString();
-  const path =
-    CONFIG.tradeMode === "spot"
-      ? "/api/v2/spot/trade/placeOrder"
-      : "/api/v2/mix/order/placeOrder";
+  const path = "/v5/order/create";
 
-  const body = JSON.stringify({
+  const bodyObj = {
+    category: CONFIG.tradeMode === "spot" ? "spot" : "linear",
     symbol,
-    side,
-    orderType: "market",
-    quantity,
-    ...(CONFIG.tradeMode === "futures" && {
-      productType: "USDT-FUTURES",
-      marginMode: "isolated",
-      marginCoin: "USDT",
-    }),
-  });
+    side: side === "buy" ? "Buy" : "Sell",
+    orderType: "Market",
+    qty: quantity,
+    ...(CONFIG.tradeMode === "spot" && { marketUnit: "baseCoin" }),
+  };
 
-  const signature = signBitGet(timestamp, "POST", path, body);
+  const body = JSON.stringify(bodyObj);
+  const signature = signBybit(timestamp, body);
 
-  const res = await fetch(`${CONFIG.bitget.baseUrl}${path}`, {
+  const res = await fetch(`${CONFIG.bybit.baseUrl}${path}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "ACCESS-KEY": CONFIG.bitget.apiKey,
-      "ACCESS-SIGN": signature,
-      "ACCESS-TIMESTAMP": timestamp,
-      "ACCESS-PASSPHRASE": CONFIG.bitget.passphrase,
+      "X-BAPI-API-KEY": CONFIG.bybit.apiKey,
+      "X-BAPI-SIGN": signature,
+      "X-BAPI-TIMESTAMP": timestamp,
+      "X-BAPI-RECV-WINDOW": CONFIG.bybit.recvWindow,
     },
     body,
   });
 
   const data = await res.json();
-  if (data.code !== "00000") {
-    throw new Error(`BitGet order failed: ${data.msg}`);
+  if (data.retCode !== 0) {
+    throw new Error(`Bybit order failed: ${data.retMsg}`);
   }
 
-  return data.data;
+  return data.result;
 }
 
 // ─── Tax CSV Logging ─────────────────────────────────────────────────────────
@@ -442,7 +494,7 @@ function writeTradeCsv(logEntry) {
   const row = [
     date,
     time,
-    "BitGet",
+    "Bybit",
     logEntry.symbol,
     side,
     quantity,
@@ -517,33 +569,20 @@ async function run() {
     return;
   }
 
-  // Fetch candle data — need enough for EMA(8) + full session for VWAP
+  // Fetch 5-minute candle data for 15m ORB + 5m FVG strategy
   console.log("\n── Fetching market data from Binance ───────────────────\n");
-  const candles = await fetchCandles(CONFIG.symbol, CONFIG.timeframe, 500);
-  const closes = candles.map((c) => c.close);
-  const price = closes[closes.length - 1];
+  const candles = await fetchCandles(CONFIG.symbol, "5m", 500);
+  const price = candles[candles.length - 1].close;
   console.log(`  Current price: $${price.toFixed(2)}`);
+  console.log(`  Candles loaded: ${candles.length} x 5m`);
+  console.log(`  Latest candle: ${new Date(candles[candles.length - 1].time).toISOString()}`);
 
-  // Calculate indicators
-  const ema8 = calcEMA(closes, 8);
-  const vwap = calcVWAP(candles);
-  const rsi3 = calcRSI(closes, 3);
-
-  console.log(`  EMA(8):  $${ema8.toFixed(2)}`);
-  console.log(`  VWAP:    $${vwap ? vwap.toFixed(2) : "N/A"}`);
-  console.log(`  RSI(3):  ${rsi3 ? rsi3.toFixed(2) : "N/A"}`);
-
-  if (!vwap || !rsi3) {
-    console.log("\n⚠️  Not enough data to calculate indicators. Exiting.");
-    return;
-  }
-
-  // Run safety check
-  const { results, allPass } = runSafetyCheck(price, ema8, vwap, rsi3, rules);
+  // Run 15m ORB + 5m FVG safety check
+  const { results, allPass, side, fvg } = runSafetyCheck(candles, rules);
 
   // Calculate position size
   const tradeSize = Math.min(
-    CONFIG.portfolioValue * 0.01,
+    CONFIG.portfolioValue * 0.30,
     CONFIG.maxTradeSizeUSD,
   );
 
@@ -553,9 +592,9 @@ async function run() {
   const logEntry = {
     timestamp: new Date().toISOString(),
     symbol: CONFIG.symbol,
-    timeframe: CONFIG.timeframe,
+    timeframe: "1m",
     price,
-    indicators: { ema8, vwap, rsi3 },
+    indicators: { strategy: "ORB-FVG" },
     conditions: results,
     allPass,
     tradeSize,
@@ -589,7 +628,7 @@ async function run() {
         `\n🔴 PLACING LIVE ORDER — $${tradeSize.toFixed(2)} BUY ${CONFIG.symbol}`,
       );
       try {
-        const order = await placeBitGetOrder(
+        const order = await placeBybitOrder(
           CONFIG.symbol,
           "buy",
           tradeSize,
