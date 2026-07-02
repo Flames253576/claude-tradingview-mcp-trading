@@ -1,4 +1,4 @@
 .env
 *.log
-safety-check-log.json
 node_modules/
+safety-check-log.json

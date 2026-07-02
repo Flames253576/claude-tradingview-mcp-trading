@@ -13,6 +13,7 @@ import "dotenv/config";
 import { readFileSync, writeFileSync, existsSync, appendFileSync } from "fs";
 import crypto from "crypto";
 import { execSync } from "child_process";
+import nodemailer from "nodemailer";
 
 // ─── Onboarding ───────────────────────────────────────────────────────────────
 
@@ -20,7 +21,10 @@ function checkOnboarding() {
   const required = ["BYBIT_API_KEY", "BYBIT_SECRET_KEY"];
   const missing = required.filter((k) => !process.env[k]);
 
-  if (!existsSync(".env")) {
+  // On Railway, env vars are injected directly — no .env file exists
+  const isCloud = !!process.env.RAILWAY_ENVIRONMENT;
+
+  if (!isCloud && !existsSync(".env")) {
     console.log(
       "\n⚠️  No .env file found — opening it for you to fill in...\n",
     );
@@ -50,13 +54,12 @@ function checkOnboarding() {
   }
 
   if (missing.length > 0) {
-    console.log(`\n⚠️  Missing credentials in .env: ${missing.join(", ")}`);
-    console.log("Opening .env for you now...\n");
-    try {
-      execSync("open .env");
-    } catch {}
-    console.log("Add the missing values then re-run: node bot.js\n");
-    process.exit(0);
+    console.error(`\n❌ Missing credentials: ${missing.join(", ")}`);
+    if (!isCloud) {
+      try { execSync("open .env"); } catch {}
+      console.log("Add the missing values then re-run: node bot.js\n");
+    }
+    process.exit(1);
   }
 
   // Always print the CSV location so users know where to find their trade log
@@ -86,7 +89,144 @@ const CONFIG = {
   },
 };
 
+const FAST_PERIOD = parseInt(process.env.FAST_EMA || "9");
+const SLOW_PERIOD = parseInt(process.env.SLOW_EMA || "21");
+const RSI_PERIOD = parseInt(process.env.RSI_PERIOD || "14");
+const RSI_OVERBOUGHT = parseInt(process.env.RSI_OVERBOUGHT || "70");
+const RSI_OVERSOLD = parseInt(process.env.RSI_OVERSOLD || "30");
+const MACD_FAST   = parseInt(process.env.MACD_FAST   || "12");
+const MACD_SLOW   = parseInt(process.env.MACD_SLOW   || "26");
+const MACD_SIGNAL = parseInt(process.env.MACD_SIGNAL || "9");
+
 const LOG_FILE = "safety-check-log.json";
+const POSITIONS_FILE = "positions.json";
+
+// ─── Position Tracking ───────────────────────────────────────────────────────
+
+function loadPositions() {
+  if (!existsSync(POSITIONS_FILE)) return [];
+  return JSON.parse(readFileSync(POSITIONS_FILE, "utf8"));
+}
+
+function savePositions(positions) {
+  writeFileSync(POSITIONS_FILE, JSON.stringify(positions, null, 2));
+}
+
+async function checkOpenPositions(currentPrice) {
+  const positions = loadPositions();
+  if (positions.length === 0) return;
+
+  console.log(`\n── Open Positions Check ─────────────────────────────────\n`);
+
+  const remaining = [];
+
+  for (const pos of positions) {
+    const isLong = pos.side === "long";
+    let fullyClose = false;
+
+    // ── TP1 check (50% close, SL → breakeven) ──
+    if (!pos.tp1Hit) {
+      const hitTP1 = isLong ? currentPrice >= pos.tp1 : currentPrice <= pos.tp1;
+      if (hitTP1) {
+        pos.tp1Hit = true;
+        const halfQty = pos.quantity / 2;
+        const pnl = isLong
+          ? (pos.tp1 - pos.entryPrice) * halfQty
+          : (pos.entryPrice - pos.tp1) * halfQty;
+        const fee = pos.tp1 * halfQty * 0.001;
+        const netPnl = pnl - fee;
+        console.log(`  ✅ ${pos.symbol} TP1 hit @ $${pos.tp1.toFixed(2)} — closed 50% | P&L: +$${netPnl.toFixed(2)}`);
+        pos.stopLoss = pos.entryPrice;
+        console.log(`  🔒 SL moved to breakeven: $${pos.stopLoss.toFixed(2)}`);
+        await sendEmail(
+          `✅ TP1 hit — ${pos.symbol}`,
+          `TP1 hit @ $${pos.tp1.toFixed(2)}\n\nSymbol : ${pos.symbol}\nSide   : ${pos.side.toUpperCase()}\nEntry  : $${pos.entryPrice.toFixed(2)}\nClosed : 50% of position\nP&L    : +$${netPnl.toFixed(2)}\nSL moved to breakeven: $${pos.stopLoss.toFixed(2)}\nTime   : ${new Date().toISOString()}`
+        );
+        if (!pos.paperTrading) {
+          try {
+            await placeBybitOrder(pos.symbol, isLong ? "sell" : "buy", halfQty * pos.tp1, pos.tp1);
+          } catch (err) {
+            console.log(`  ⚠️  TP1 close order failed: ${err.message}`);
+          }
+        }
+        writeExitCsv(pos, pos.tp1, "TP1", netPnl, halfQty);
+      }
+    }
+
+    // ── TP2 check (remaining 50% close) ──
+    if (pos.tp1Hit && !pos.tp2Hit) {
+      const hitTP2 = isLong ? currentPrice >= pos.tp2 : currentPrice <= pos.tp2;
+      if (hitTP2) {
+        pos.tp2Hit = true;
+        const halfQty = pos.quantity / 2;
+        const pnl = isLong
+          ? (pos.tp2 - pos.entryPrice) * halfQty
+          : (pos.entryPrice - pos.tp2) * halfQty;
+        const fee = pos.tp2 * halfQty * 0.001;
+        const netPnl = pnl - fee;
+        console.log(`  ✅ ${pos.symbol} TP2 hit @ $${pos.tp2.toFixed(2)} — closed remaining 50% | P&L: +$${netPnl.toFixed(2)}`);
+        await sendEmail(
+          `✅ TP2 hit — ${pos.symbol} (position closed)`,
+          `TP2 hit @ $${pos.tp2.toFixed(2)}\n\nSymbol : ${pos.symbol}\nSide   : ${pos.side.toUpperCase()}\nEntry  : $${pos.entryPrice.toFixed(2)}\nClosed : remaining 50% of position\nP&L    : +$${netPnl.toFixed(2)}\nTime   : ${new Date().toISOString()}`
+        );
+        if (!pos.paperTrading) {
+          try {
+            await placeBybitOrder(pos.symbol, isLong ? "sell" : "buy", halfQty * pos.tp2, pos.tp2);
+          } catch (err) {
+            console.log(`  ⚠️  TP2 close order failed: ${err.message}`);
+          }
+        }
+        writeExitCsv(pos, pos.tp2, "TP2", netPnl, halfQty);
+        fullyClose = true;
+      }
+    }
+
+    if (fullyClose) continue;
+
+    // ── SL check ──
+    const hitSL = isLong ? currentPrice <= pos.stopLoss : currentPrice >= pos.stopLoss;
+    if (hitSL) {
+      const remainQty = pos.tp1Hit ? pos.quantity / 2 : pos.quantity;
+      const pnl = isLong
+        ? (pos.stopLoss - pos.entryPrice) * remainQty
+        : (pos.entryPrice - pos.stopLoss) * remainQty;
+      const fee = pos.stopLoss * remainQty * 0.001;
+      const netPnl = pnl - fee;
+      const label = pos.tp1Hit ? "SL (breakeven)" : "SL";
+      console.log(`  🛑 ${pos.symbol} ${label} hit @ $${pos.stopLoss.toFixed(2)} | P&L: ${netPnl >= 0 ? "+" : ""}$${netPnl.toFixed(2)}`);
+      await sendEmail(
+        `🛑 ${label} hit — ${pos.symbol} (position closed)`,
+        `${label} hit @ $${pos.stopLoss.toFixed(2)}\n\nSymbol : ${pos.symbol}\nSide   : ${pos.side.toUpperCase()}\nEntry  : $${pos.entryPrice.toFixed(2)}\nClosed : ${pos.tp1Hit ? "remaining 50%" : "full position"}\nP&L    : ${netPnl >= 0 ? "+" : ""}$${netPnl.toFixed(2)}\nTime   : ${new Date().toISOString()}`
+      );
+      if (!pos.paperTrading) {
+        try {
+          await placeBybitOrder(pos.symbol, isLong ? "sell" : "buy", remainQty * pos.stopLoss, pos.stopLoss);
+        } catch (err) {
+          console.log(`  ⚠️  SL close order failed: ${err.message}`);
+        }
+      }
+      writeExitCsv(pos, pos.stopLoss, label, netPnl, remainQty);
+      continue;
+    }
+
+    // ── Still open ──
+    const tp = pos.tp1Hit ? pos.tp2 : pos.tp1;
+    const tpLabel = pos.tp1Hit ? "TP2" : "TP1";
+    const distToTP = isLong ? tp - currentPrice : currentPrice - tp;
+    const distToSL = isLong ? currentPrice - pos.stopLoss : pos.stopLoss - currentPrice;
+    console.log(`  📊 ${pos.symbol} OPEN [${pos.tp1Hit ? "TP1 done, waiting TP2" : "waiting TP1"}] — Price $${currentPrice.toFixed(2)} | ${tpLabel} $${tp.toFixed(2)} (+$${distToTP.toFixed(2)}) | SL $${pos.stopLoss.toFixed(2)} (-$${distToSL.toFixed(2)})`);
+    remaining.push(pos);
+  }
+
+  savePositions(remaining);
+}
+
+function saveOpenPosition(symbol, side, entryPrice, stopLoss, tp1, tp2, quantity, orderId, paperTrading) {
+  const positions = loadPositions();
+  positions.push({ symbol, side, entryPrice, stopLoss, tp1, tp2, tp1Hit: false, tp2Hit: false, quantity, orderId, paperTrading, openedAt: new Date().toISOString() });
+  savePositions(positions);
+  console.log(`  Position saved → ${POSITIONS_FILE} (TP1 $${tp1.toFixed(2)} | TP2 $${tp2.toFixed(2)} | SL $${stopLoss.toFixed(2)})`);
+}
 
 // ─── Logging ────────────────────────────────────────────────────────────────
 
@@ -172,167 +312,219 @@ function calcVWAP(candles) {
   return cumVol === 0 ? null : cumTPV / cumVol;
 }
 
-// ─── 15m ORB + 5m FVG Safety Check ──────────────────────────────────────────
+// ─── Reversal Divergence Safety Check ────────────────────────────────────────
 
-function detectFVGTouchingRange(candles5m, orbHigh, orbLow) {
-  // Scan recent 5m candles for a 3-candle FVG that touches the opening range
-  // Bullish FVG: candle[i-1].high < candle[i+1].low, middle candle bullish, touches orbHigh
-  // Bearish FVG: candle[i-1].low > candle[i+1].high, middle candle bearish, touches orbLow
-  for (let i = 1; i < candles5m.length - 1; i++) {
-    const c1 = candles5m[i - 1];
-    const c2 = candles5m[i];
-    const c3 = candles5m[i + 1];
-    if (!c1 || !c2 || !c3) continue;
-
-    const bullishFVG = c1.high < c3.low && c2.close > c2.open;
-    const bearishFVG = c1.low > c3.high && c2.close < c2.open;
-
-    if (bullishFVG) {
-      // At least one candle inside range, at least one above orbHigh
-      const touchesHigh = c1.close <= orbHigh || c2.low <= orbHigh || c3.low <= orbHigh;
-      const breakHigh   = c2.close > orbHigh || c3.close > orbHigh;
-      if (touchesHigh && breakHigh) {
-        const fvgLow  = c1.high;  // bottom of gap
-        const fvgHigh = c3.low;   // top of gap
-        const limitEntry = (fvgLow + fvgHigh) / 2;
-        const stopLoss   = c1.low;
-        return { type: "bullish", fvgLow, fvgHigh, limitEntry, stopLoss, candleIdx: i };
-      }
-    }
-
-    if (bearishFVG) {
-      const touchesLow = c1.close >= orbLow || c2.high >= orbLow || c3.high >= orbLow;
-      const breakLow   = c2.close < orbLow || c3.close < orbLow;
-      if (touchesLow && breakLow) {
-        const fvgHigh = c1.low;   // top of gap
-        const fvgLow  = c3.high;  // bottom of gap
-        const limitEntry = (fvgLow + fvgHigh) / 2;
-        const stopLoss   = c1.high;
-        return { type: "bearish", fvgLow, fvgHigh, limitEntry, stopLoss, candleIdx: i };
-      }
-    }
+function calcEMAArray(closes, period) {
+  const result = closes.map(() => null);
+  if (closes.length < period) return result;
+  const multiplier = 2 / (period + 1);
+  let ema = closes.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  result[period - 1] = ema;
+  for (let i = period; i < closes.length; i++) {
+    ema = closes[i] * multiplier + ema * (1 - multiplier);
+    result[i] = ema;
   }
-  return null;
+  return result;
 }
 
-// Returns the active session config if we're in a valid trading window
-function getActiveSession(candles5m, now) {
-  const todayUTC = now.toISOString().slice(0, 10);
+function calcMACD(closes, fast = MACD_FAST, slow = MACD_SLOW, signal = MACD_SIGNAL) {
+  const fastEMAs = calcEMAArray(closes, fast);
+  const slowEMAs = calcEMAArray(closes, slow);
 
-  const sessions = [
-    {
-      name: "London",
-      // 8:00 AM London = 07:00 UTC (BST/summer) or 08:00 UTC (GMT/winter)
-      opens: [
-        new Date(`${todayUTC}T07:00:00.000Z`).getTime(), // BST (Apr–Oct)
-        new Date(`${todayUTC}T08:00:00.000Z`).getTime(), // GMT (Nov–Mar)
-      ],
-      windowMins: 120, // 8:00–10:00 AM London
-    },
-    {
-      name: "New York",
-      // 9:30 AM EST = 13:30 UTC (EDT) or 14:30 UTC (EST)
-      opens: [
-        new Date(`${todayUTC}T13:30:00.000Z`).getTime(), // EDT (Mar–Nov)
-        new Date(`${todayUTC}T14:30:00.000Z`).getTime(), // EST (Nov–Mar)
-      ],
-      windowMins: 135, // 9:30–12:00 PM EST
-    },
-  ];
+  const macdValues = closes.map((_, i) =>
+    fastEMAs[i] != null && slowEMAs[i] != null ? fastEMAs[i] - slowEMAs[i] : null
+  );
 
-  for (const session of sessions) {
-    for (const openTime of session.opens) {
-      const orbEnd   = openTime + 15 * 60000; // 15m candle closes
-      const winClose = openTime + (session.windowMins + 15) * 60000;
+  const macdNonNull = macdValues.filter((v) => v != null);
+  if (macdNonNull.length < signal) return null;
 
-      // ORB candle must exist in data
-      const orbCandle = candles5m.find(
-        (c) => c.time >= openTime && c.time < openTime + 15 * 60000,
-      );
-      if (!orbCandle) continue;
+  const signalEMAs = calcEMAArray(macdNonNull, signal);
+  const macdLine   = macdNonNull[macdNonNull.length - 1];
+  const signalLine = signalEMAs[signalEMAs.length - 1];
+  if (signalLine == null) return null;
 
-      const orbComplete    = now.getTime() >= orbEnd;
-      const beforeDeadline = now.getTime() < winClose;
+  return { line: macdLine, signal: signalLine, histogram: macdLine - signalLine };
+}
 
-      if (orbComplete && beforeDeadline) {
-        const orbCandles = candles5m.filter(
-          (c) => c.time >= openTime && c.time < orbEnd,
-        );
+function calcRSIArray(closes, period = 14) {
+  const result = closes.map(() => null);
+  if (closes.length < period + 1) return result;
+
+  let avgGain = 0, avgLoss = 0;
+  for (let i = 1; i <= period; i++) {
+    const diff = closes[i] - closes[i - 1];
+    if (diff > 0) avgGain += diff; else avgLoss -= diff;
+  }
+  avgGain /= period;
+  avgLoss /= period;
+
+  result[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+
+  for (let i = period + 1; i < closes.length; i++) {
+    const diff = closes[i] - closes[i - 1];
+    avgGain = (avgGain * (period - 1) + (diff > 0 ? diff : 0)) / period;
+    avgLoss = (avgLoss * (period - 1) + (diff < 0 ? -diff : 0)) / period;
+    result[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  }
+
+  return result;
+}
+
+function findSwingHighs(candles, lookback = 3) {
+  const highs = [];
+  for (let i = lookback; i < candles.length - lookback; i++) {
+    const h = candles[i].high;
+    let isSwing = true;
+    for (let j = i - lookback; j <= i + lookback; j++) {
+      if (j !== i && candles[j].high >= h) { isSwing = false; break; }
+    }
+    if (isSwing) highs.push(i);
+  }
+  return highs;
+}
+
+function findSwingLows(candles, lookback = 3) {
+  const lows = [];
+  for (let i = lookback; i < candles.length - lookback; i++) {
+    const l = candles[i].low;
+    let isSwing = true;
+    for (let j = i - lookback; j <= i + lookback; j++) {
+      if (j !== i && candles[j].low <= l) { isSwing = false; break; }
+    }
+    if (isSwing) lows.push(i);
+  }
+  return lows;
+}
+
+function detectDivergence(candles, rsiArray) {
+  const SWING_LOOKBACK = 3;
+  const DIVERGENCE_WINDOW = 30;
+  const recentStart = candles.length - DIVERGENCE_WINDOW;
+
+  const recentHighs = findSwingHighs(candles, SWING_LOOKBACK).filter((i) => i >= recentStart);
+  const recentLows  = findSwingLows(candles, SWING_LOOKBACK).filter((i) => i >= recentStart);
+
+  // Bearish divergence: price higher high, RSI lower high
+  if (recentHighs.length >= 2) {
+    const h1 = recentHighs[recentHighs.length - 2];
+    const h2 = recentHighs[recentHighs.length - 1];
+    if (rsiArray[h1] != null && rsiArray[h2] != null) {
+      const priceMadeHigherHigh = candles[h2].high > candles[h1].high;
+      const rsiMadeLowerHigh    = rsiArray[h2] < rsiArray[h1];
+      if (priceMadeHigherHigh && rsiMadeLowerHigh) {
         return {
-          name: session.name,
-          openTime,
-          orbEnd,
-          winClose,
-          orbHigh: Math.max(...orbCandles.map((c) => c.high)),
-          orbLow:  Math.min(...orbCandles.map((c) => c.low)),
-          sessionCandles: candles5m.filter((c) => c.time >= orbEnd),
+          type: "bearish",
+          swingCandle: candles[h2],
+          pricePoint1: candles[h1].high, pricePoint2: candles[h2].high,
+          rsiPoint1: rsiArray[h1],       rsiPoint2: rsiArray[h2],
         };
       }
     }
   }
+
+  // Bullish divergence: price lower low, RSI higher low
+  if (recentLows.length >= 2) {
+    const l1 = recentLows[recentLows.length - 2];
+    const l2 = recentLows[recentLows.length - 1];
+    if (rsiArray[l1] != null && rsiArray[l2] != null) {
+      const priceMadeLowerLow  = candles[l2].low < candles[l1].low;
+      const rsiMadeHigherLow   = rsiArray[l2] > rsiArray[l1];
+      if (priceMadeLowerLow && rsiMadeHigherLow) {
+        return {
+          type: "bullish",
+          swingCandle: candles[l2],
+          pricePoint1: candles[l1].low, pricePoint2: candles[l2].low,
+          rsiPoint1: rsiArray[l1],      rsiPoint2: rsiArray[l2],
+        };
+      }
+    }
+  }
+
   return null;
 }
 
-function runSafetyCheck(candles5m, rules) {
+function runSafetyCheck(candles) {
   const results = [];
 
   const check = (label, required, actual, pass) => {
     results.push({ label, required, actual, pass });
-    const icon = pass ? "✅" : "🚫";
-    console.log(`  ${icon} ${label}`);
+    console.log(`  ${pass ? "✅" : "🚫"} ${label}`);
     console.log(`     Required: ${required} | Actual: ${actual}`);
   };
 
-  console.log("\n── Safety Check (15m ORB + 5m FVG) ─────────────────────\n");
+  console.log("\n── Safety Check (Reversal Divergence) ───────────────────\n");
 
-  const now = new Date();
-  const session = getActiveSession(candles5m, now);
+  const closes  = candles.map((c) => c.close);
+  const rsiArray = calcRSIArray(closes, RSI_PERIOD);
+  const currentRSI = rsiArray[rsiArray.length - 1];
+  const macd = calcMACD(closes);
 
-  // ── Check 1: Active trading session
-  check(
-    "Active trading session (London 8–10am / New York 9:45am–12pm)",
-    "Yes",
-    session ? `Yes — ${session.name} session` : "No active session right now",
-    session !== null,
-  );
+  console.log(`  RSI(${RSI_PERIOD}): ${currentRSI?.toFixed(1) ?? "N/A"}`);
+  if (macd) console.log(`  MACD: ${macd.line.toFixed(2)} | Signal: ${macd.signal.toFixed(2)} | Hist: ${macd.histogram.toFixed(2)}\n`);
 
-  if (!session) {
-    return { results, allPass: false, side: null, fvg: null };
-  }
-
-  console.log(`\n  Session: ${session.name}`);
-  console.log(`  Opening Range (15m): High $${session.orbHigh.toFixed(2)} | Low $${session.orbLow.toFixed(2)}\n`);
-
-  // ── Check 2: FVG touching the opening range on 5m chart
-  const fvg = detectFVGTouchingRange(session.sessionCandles, session.orbHigh, session.orbLow);
+  const divergence = detectDivergence(candles, rsiArray);
 
   check(
-    "5m Fair Value Gap touching opening range",
-    "3-candle FVG with one body inside range, one outside",
-    fvg
-      ? `${fvg.type.toUpperCase()} FVG — entry $${fvg.limitEntry.toFixed(2)}, SL $${fvg.stopLoss.toFixed(2)}`
-      : "No valid FVG found yet",
-    fvg !== null,
+    "RSI Divergence on recent swing points",
+    "Bullish or bearish divergence in last 30 candles",
+    divergence
+      ? `${divergence.type.toUpperCase()} — price ${divergence.type === "bearish" ? "higher high" : "lower low"} ($${divergence.pricePoint2.toFixed(2)}) vs RSI ${divergence.type === "bearish" ? "lower high" : "higher low"} (${divergence.rsiPoint2.toFixed(1)})`
+      : "No divergence detected in last 30 candles",
+    divergence !== null,
   );
 
-  const side = fvg ? (fvg.type === "bullish" ? "long" : "short") : null;
+  let side = null;
+  let entryPrice = null;
+  let stopLoss = null;
+  let takeProfit = null;
+  let tp1 = null;
+  let tp2 = null;
 
-  if (side) {
-    const riskPerUnit = Math.abs(fvg.limitEntry - fvg.stopLoss);
-    const target = fvg.type === "bullish"
-      ? fvg.limitEntry + riskPerUnit * 2
-      : fvg.limitEntry - riskPerUnit * 2;
+  if (divergence) {
+    side = divergence.type === "bullish" ? "long" : "short";
+
+    const macdPass = macd !== null && (side === "long" ? macd.histogram > 0 || macd.line > macd.signal : macd.histogram < 0 || macd.line < macd.signal);
+    check(
+      `MACD(${MACD_FAST},${MACD_SLOW},${MACD_SIGNAL}) momentum confirmation`,
+      side === "long" ? "Histogram > 0 or MACD line > Signal (turning up)" : "Histogram < 0 or MACD line < Signal (turning down)",
+      macd ? `Hist ${macd.histogram.toFixed(2)} | MACD ${macd.line.toFixed(2)} vs Signal ${macd.signal.toFixed(2)}` : "N/A",
+      macdPass,
+    );
+
+    const rsiPass = currentRSI !== null && (side === "long" ? currentRSI < RSI_OVERBOUGHT : currentRSI > RSI_OVERSOLD);
+    check(
+      `RSI(${RSI_PERIOD}) not at extreme`,
+      side === "long" ? `RSI < ${RSI_OVERBOUGHT} (room to rally)` : `RSI > ${RSI_OVERSOLD} (room to fall)`,
+      currentRSI !== null ? `RSI = ${currentRSI.toFixed(1)}` : "N/A",
+      rsiPass,
+    );
+
+    entryPrice = candles[candles.length - 1].close;
+
+    if (side === "long") {
+      stopLoss   = divergence.swingCandle.low * 0.999;
+      tp1        = entryPrice + (entryPrice - stopLoss) * 1;
+      tp2        = entryPrice + (entryPrice - stopLoss) * 2;
+    } else {
+      stopLoss   = divergence.swingCandle.high * 1.001;
+      tp1        = entryPrice - (stopLoss - entryPrice) * 1;
+      tp2        = entryPrice - (stopLoss - entryPrice) * 2;
+    }
+
+    const risk = Math.abs(entryPrice - stopLoss);
     console.log(`\n  Bias: ${side.toUpperCase()}`);
-    console.log(`  Limit entry:  $${fvg.limitEntry.toFixed(2)}`);
-    console.log(`  Stop loss:    $${fvg.stopLoss.toFixed(2)}`);
-    console.log(`  Target (2:1): $${target.toFixed(2)}`);
-    console.log(`  Risk per unit: $${riskPerUnit.toFixed(2)}`);
+    console.log(`  Divergence: ${divergence.type.toUpperCase()}`);
+    console.log(`  Entry (market):  $${entryPrice.toFixed(2)}`);
+    console.log(`  Stop loss:       $${stopLoss.toFixed(2)}`);
+    console.log(`  TP1 (1:1 R:R):   $${tp1.toFixed(2)}  → close 50%, move SL to entry`);
+    console.log(`  TP2 (2:1 R:R):   $${tp2.toFixed(2)}  → close remaining 50%`);
+    console.log(`  Risk per unit:   $${risk.toFixed(2)}`);
   } else {
-    console.log(`\n  Bias: NEUTRAL — waiting for valid FVG setup`);
+    console.log("\n  Bias: NEUTRAL — no divergence detected in last 30 candles");
   }
 
   const allPass = results.every((r) => r.pass);
-  return { results, allPass, side, fvg };
+  return { results, allPass, side, entryPrice, stopLoss, tp1, tp2 };
 }
 
 // ─── Trade Limits ────────────────────────────────────────────────────────────
@@ -382,7 +574,7 @@ function signBybit(timestamp, body = "") {
     .digest("hex");
 }
 
-async function placeBybitOrder(symbol, side, sizeUSD, price) {
+async function placeBybitOrder(symbol, side, sizeUSD, price, orderType = "Market") {
   const quantity = (sizeUSD / price).toFixed(6);
   const timestamp = Date.now().toString();
   const path = "/v5/order/create";
@@ -391,9 +583,10 @@ async function placeBybitOrder(symbol, side, sizeUSD, price) {
     category: CONFIG.tradeMode === "spot" ? "spot" : "linear",
     symbol,
     side: side === "buy" ? "Buy" : "Sell",
-    orderType: "Market",
+    orderType: orderType === "Limit" ? "Limit" : "Market",
     qty: quantity,
-    ...(CONFIG.tradeMode === "spot" && { marketUnit: "baseCoin" }),
+    ...(orderType === "Limit" && { price: price.toFixed(2), timeInForce: "GTC" }),
+    ...(orderType !== "Limit" && CONFIG.tradeMode === "spot" && { marketUnit: "baseCoin" }),
   };
 
   const body = JSON.stringify(bodyObj);
@@ -472,7 +665,7 @@ function writeTradeCsv(logEntry) {
     orderId = "BLOCKED";
     notes = `Failed: ${failed}`;
   } else if (logEntry.paperTrading) {
-    side = "BUY";
+    side = logEntry.side === "long" ? "BUY" : "SELL";
     quantity = (logEntry.tradeSize / logEntry.price).toFixed(6);
     totalUSD = logEntry.tradeSize.toFixed(2);
     fee = (logEntry.tradeSize * 0.001).toFixed(4);
@@ -481,7 +674,7 @@ function writeTradeCsv(logEntry) {
     mode = "PAPER";
     notes = "All conditions met";
   } else {
-    side = "BUY";
+    side = logEntry.side === "long" ? "BUY" : "SELL";
     quantity = (logEntry.tradeSize / logEntry.price).toFixed(6);
     totalUSD = logEntry.tradeSize.toFixed(2);
     fee = (logEntry.tradeSize * 0.001).toFixed(4);
@@ -515,6 +708,29 @@ function writeTradeCsv(logEntry) {
   console.log(`Tax record saved → ${CSV_FILE}`);
 }
 
+function writeExitCsv(pos, exitPrice, exitReason, netPnl, qty) {
+  const closeQty = qty ?? pos.quantity;
+  const now = new Date();
+  const date = now.toISOString().slice(0, 10);
+  const time = now.toISOString().slice(11, 19);
+  const totalUSD = (exitPrice * closeQty).toFixed(2);
+  const fee = (exitPrice * closeQty * 0.001).toFixed(4);
+  const mode = pos.paperTrading ? "PAPER" : "LIVE";
+  const side = pos.side === "long" ? "SELL" : "BUY";
+  const notes = `${exitReason} hit — P&L: ${netPnl >= 0 ? "+" : ""}$${netPnl.toFixed(2)} | Entry $${pos.entryPrice.toFixed(2)}`;
+
+  const row = [
+    date, time, "Bybit", pos.symbol, side,
+    closeQty.toFixed(6), exitPrice.toFixed(2),
+    totalUSD, fee, (parseFloat(totalUSD) - parseFloat(fee)).toFixed(2),
+    pos.orderId || "", mode, `"${notes}"`,
+  ].join(",");
+
+  if (!existsSync(CSV_FILE)) writeFileSync(CSV_FILE, CSV_HEADERS + "\n");
+  appendFileSync(CSV_FILE, row + "\n");
+  console.log(`Exit logged → ${CSV_FILE} | ${notes}`);
+}
+
 // Tax summary command: node bot.js --tax-summary
 function generateTaxSummary() {
   if (!existsSync(CSV_FILE)) {
@@ -525,22 +741,57 @@ function generateTaxSummary() {
   const lines = readFileSync(CSV_FILE, "utf8").trim().split("\n");
   const rows = lines.slice(1).map((l) => l.split(","));
 
-  const live = rows.filter((r) => r[11] === "LIVE");
-  const paper = rows.filter((r) => r[11] === "PAPER");
+  const live    = rows.filter((r) => r[11] === "LIVE");
+  const paper   = rows.filter((r) => r[11] === "PAPER");
   const blocked = rows.filter((r) => r[11] === "BLOCKED");
 
+  // Exit rows are SELL rows with P&L in notes
+  const liveExits  = live.filter((r) => r[4] === "SELL" || r[4] === "BUY" && r[12]?.includes("P&L"));
   const totalVolume = live.reduce((sum, r) => sum + parseFloat(r[7] || 0), 0);
-  const totalFees = live.reduce((sum, r) => sum + parseFloat(r[8] || 0), 0);
+  const totalFees   = live.reduce((sum, r) => sum + parseFloat(r[8] || 0), 0);
+
+  // Extract P&L from notes: "TP hit — P&L: +$12.34"
+  let totalPnl = 0;
+  for (const r of liveExits) {
+    const match = (r[12] || "").match(/P&L: ([+-]?\$?[\d.]+)/);
+    if (match) totalPnl += parseFloat(match[1].replace("$", ""));
+  }
+
+  const openPositions = loadPositions().filter((p) => !p.paperTrading);
 
   console.log("\n── Tax Summary ──────────────────────────────────────────\n");
   console.log(`  Total decisions logged : ${rows.length}`);
-  console.log(`  Live trades executed   : ${live.length}`);
+  console.log(`  Live trades executed   : ${live.filter((r) => r[4] === "BUY").length}`);
+  console.log(`  Live trades closed     : ${liveExits.length}`);
+  console.log(`  Open positions         : ${openPositions.length}`);
   console.log(`  Paper trades           : ${paper.length}`);
   console.log(`  Blocked by safety check: ${blocked.length}`);
   console.log(`  Total volume (USD)     : $${totalVolume.toFixed(2)}`);
   console.log(`  Total fees paid (est.) : $${totalFees.toFixed(4)}`);
+  console.log(`  Realised P&L           : ${totalPnl >= 0 ? "+" : ""}$${totalPnl.toFixed(2)}`);
   console.log(`\n  Full record: ${CSV_FILE}`);
   console.log("─────────────────────────────────────────────────────────\n");
+}
+
+// ─── Email Notifications ─────────────────────────────────────────────────────
+
+async function sendEmail(subject, body) {
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) return;
+  const transporter = nodemailer.createTransport({
+    service: "gmail",
+    auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS },
+  });
+  try {
+    await transporter.sendMail({
+      from: process.env.EMAIL_USER,
+      to: process.env.EMAIL_TO,
+      subject,
+      text: body,
+    });
+    console.log(`📧 Email sent → ${process.env.EMAIL_TO}`);
+  } catch (err) {
+    console.log(`⚠️  Email failed: ${err.message}`);
+  }
 }
 
 // ─── Main ────────────────────────────────────────────────────────────────────
@@ -569,16 +820,19 @@ async function run() {
     return;
   }
 
-  // Fetch 5-minute candle data for 15m ORB + 5m FVG strategy
-  console.log("\n── Fetching market data from Binance ───────────────────\n");
-  const candles = await fetchCandles(CONFIG.symbol, "5m", 500);
+  // Fetch candle data for reversal divergence strategy
+  console.log("\n── Fetching market data from Bybit ─────────────────────\n");
+  const candles = await fetchCandles(CONFIG.symbol, CONFIG.timeframe, 200);
   const price = candles[candles.length - 1].close;
   console.log(`  Current price: $${price.toFixed(2)}`);
-  console.log(`  Candles loaded: ${candles.length} x 5m`);
+  console.log(`  Candles loaded: ${candles.length} x ${CONFIG.timeframe}`);
   console.log(`  Latest candle: ${new Date(candles[candles.length - 1].time).toISOString()}`);
 
-  // Run 15m ORB + 5m FVG safety check
-  const { results, allPass, side, fvg } = runSafetyCheck(candles, rules);
+  // Check if any open positions have hit TP or SL
+  await checkOpenPositions(price);
+
+  // Run reversal divergence safety check
+  const { results, allPass, side, entryPrice, stopLoss, tp1, tp2 } = runSafetyCheck(candles);
 
   // Calculate position size
   const tradeSize = Math.min(
@@ -592,9 +846,10 @@ async function run() {
   const logEntry = {
     timestamp: new Date().toISOString(),
     symbol: CONFIG.symbol,
-    timeframe: "1m",
+    timeframe: CONFIG.timeframe,
+    side,
     price,
-    indicators: { strategy: "ORB-FVG" },
+    indicators: { strategy: `Reversal-Divergence-RSI${RSI_PERIOD}-MACD${MACD_FAST}/${MACD_SLOW}/${MACD_SIGNAL}` },
     conditions: results,
     allPass,
     tradeSize,
@@ -614,29 +869,36 @@ async function run() {
     console.log(`   Failed conditions:`);
     failed.forEach((f) => console.log(`   - ${f}`));
   } else {
+    await sendEmail(
+      `🚨 Trading Signal: ${side.toUpperCase()} ${CONFIG.symbol}`,
+      `Trading Bot Signal\n\nSymbol : ${CONFIG.symbol}\nSide   : ${side.toUpperCase()}\nEntry  : $${entryPrice.toFixed(2)}\nSL     : $${stopLoss.toFixed(2)}\nTP     : $${takeProfit.toFixed(2)}\nSize   : $${tradeSize.toFixed(2)}\nTime   : ${new Date().toISOString()}\nMode   : ${CONFIG.paperTrading ? "PAPER" : "LIVE"}`
+    );
     console.log(`✅ ALL CONDITIONS MET`);
+
+    const orderSide = side === "long" ? "buy" : "sell";
 
     if (CONFIG.paperTrading) {
       console.log(
-        `\n📋 PAPER TRADE — would buy ${CONFIG.symbol} ~$${tradeSize.toFixed(2)} at market`,
+        `\n📋 PAPER TRADE — would ${orderSide} ${CONFIG.symbol} ~$${tradeSize.toFixed(2)} market @ $${entryPrice.toFixed(2)}`,
       );
+      console.log(`   SL $${stopLoss.toFixed(2)} | TP1 $${tp1.toFixed(2)} | TP2 $${tp2.toFixed(2)}`);
       console.log(`   (Set PAPER_TRADING=false in .env to place real orders)`);
       logEntry.orderPlaced = true;
       logEntry.orderId = `PAPER-${Date.now()}`;
+      const quantity = tradeSize / entryPrice;
+      saveOpenPosition(CONFIG.symbol, side, entryPrice, stopLoss, tp1, tp2, quantity, logEntry.orderId, true);
     } else {
       console.log(
-        `\n🔴 PLACING LIVE ORDER — $${tradeSize.toFixed(2)} BUY ${CONFIG.symbol}`,
+        `\n🔴 PLACING LIVE MARKET ORDER — $${tradeSize.toFixed(2)} ${orderSide.toUpperCase()} ${CONFIG.symbol} @ ~$${entryPrice.toFixed(2)}`,
       );
+      console.log(`   SL $${stopLoss.toFixed(2)} | TP1 $${tp1.toFixed(2)} | TP2 $${tp2.toFixed(2)}`);
       try {
-        const order = await placeBybitOrder(
-          CONFIG.symbol,
-          "buy",
-          tradeSize,
-          price,
-        );
+        const order = await placeBybitOrder(CONFIG.symbol, orderSide, tradeSize, entryPrice, "Market");
         logEntry.orderPlaced = true;
         logEntry.orderId = order.orderId;
         console.log(`✅ ORDER PLACED — ${order.orderId}`);
+        const quantity = tradeSize / entryPrice;
+        saveOpenPosition(CONFIG.symbol, side, entryPrice, stopLoss, tp1, tp2, quantity, order.orderId, false);
       } catch (err) {
         console.log(`❌ ORDER FAILED — ${err.message}`);
         logEntry.error = err.message;
